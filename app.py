@@ -129,6 +129,69 @@ _WININFO_JS = """
 })()
 """
 
+_SERVER_LINKS_JS = """
+(function(){
+    var seen = {};
+    var out = [];
+    var anchors = document.querySelectorAll('a[href]');
+    for (var i = 0; i < anchors.length; i++) {
+        var href = anchors[i].getAttribute('href') || '';
+        var m = href.match(/\\/servers\\/(\\d+)/);
+        if (!m || seen[m[1]]) continue;
+        seen[m[1]] = true;
+        var titleEl = anchors[i].querySelector('.server-title, h3, h2, .server-name');
+        out.push({
+            id: m[1],
+            href: href,
+            name: titleEl ? (titleEl.textContent || '').trim() : ''
+        });
+    }
+    return out;
+})()
+"""
+
+_INVENTORY_LINKS_JS = """
+var done = arguments[arguments.length - 1];
+(function(){
+    try {
+        var body = document.body || {};
+        var ds = body.dataset || {};
+        var url = ds.dashboardInventoryUrl || '/dashboard/servers?server_page=1';
+        var account = ds.dashboardAccount || '';
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', url, true);
+        xhr.setRequestHeader('Accept', 'application/json');
+        if (account) xhr.setRequestHeader('X-Dashboard-Account', account);
+        xhr.onload = function(){
+            try {
+                if (xhr.status !== 200) { done([]); return; }
+                var state = JSON.parse(xhr.responseText || '{}');
+                var holder = document.createElement('div');
+                holder.innerHTML = state.html || '';
+                var seen = {};
+                var out = [];
+                var anchors = holder.querySelectorAll('a[href]');
+                for (var i = 0; i < anchors.length; i++) {
+                    var href = anchors[i].getAttribute('href') || '';
+                    var m = href.match(/\\/servers\\/(\\d+)/);
+                    if (!m || seen[m[1]]) continue;
+                    seen[m[1]] = true;
+                    var titleEl = anchors[i].querySelector('.server-title, h3, h2, .server-name');
+                    out.push({
+                        id: m[1],
+                        href: href,
+                        name: titleEl ? (titleEl.textContent || '').trim() : ''
+                    });
+                }
+                done(out);
+            } catch (e) { done([]); }
+        };
+        xhr.onerror = function(){ done([]); };
+        xhr.send(null);
+    } catch (e) { done([]); }
+})();
+"""
+
 def js_fill_input(sb, selector: str, text: str):
     safe_text = text.replace('\\', '\\\\').replace('"', '\\"')
     sb.execute_script(f"""
@@ -298,17 +361,23 @@ def login(sb) -> bool:
     sb.click('button[type="submit"]')
     print("⏳ 等待登录跳转...")
 
-    for _ in range(12):
+    logged_in = False
+    for _ in range(20):
         time.sleep(1)
-        cur_url = sb.get_current_url().split('?')[0].lower()
-        page_title = sb.get_title() or ""
-        if cur_url.startswith("https://betadash.lunes.host") or "Lunes host | Account page" in page_title.lower():
+        cur_url = (sb.get_current_url() or "").split('?')[0].lower()
+        page_title = (sb.get_title() or "").lower()
+        if "/login" not in cur_url and (
+            "account" in page_title
+            or "dashboard" in page_title
+            or "/servers/" in cur_url
+        ):
+            logged_in = True
             break
 
     cur_url = sb.get_current_url().split('?')[0].lower()
     page_title = sb.get_title() or ""
 
-    if "login" not in cur_url and "account" in page_title.lower():
+    if logged_in:
         print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
         return True
 
@@ -316,49 +385,126 @@ def login(sb) -> bool:
     sb.save_screenshot("login_failed.png")
     return False
 
+def _get_server_links(sb) -> list:
+    try:
+        links = sb.execute_script(_SERVER_LINKS_JS)
+    except Exception as e:
+        print(f"  ⚠️ 读取服务器链接失败: {e}")
+        return []
+    if not isinstance(links, list):
+        return []
+    return [x for x in links if isinstance(x, dict) and x.get("id")]
+
+
+def _get_server_links_from_api(sb) -> list:
+    try:
+        links = sb.execute_async_script(_INVENTORY_LINKS_JS, timeout=15)
+    except Exception as e:
+        print(f"  ⚠️ 通过账户接口读取服务器列表失败: {e}")
+        return []
+    if not isinstance(links, list):
+        return []
+    return [x for x in links if isinstance(x, dict) and x.get("id")]
+
+
+def _wait_server_links(sb, timeout: int = 30) -> list:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        links = _get_server_links(sb)
+        if links:
+            return links
+        time.sleep(1)
+    return []
+
+
+def _resolve_server_name(sb, server_id: str, fallback: str = "") -> str:
+    page_title = sb.get_title() or ""
+    if "Server " in page_title:
+        name = page_title.split("Server ", 1)[-1].strip()
+        if name:
+            return name
+    return fallback or f"ID {server_id}"
+
+
 # 访问服务器页面
 def visit_server(sb) -> (bool, dict):
     print("🔍 正在查找服务器卡片...")
+
+    current_url = sb.get_current_url() or ""
+    match = re.search(r'/servers/(\d+)', current_url)
+    if match:
+        server_id = match.group(1)
+        server_name = _resolve_server_name(sb, server_id)
+        print(f"✅ 已在服务器页面: {server_name} (ID: {server_id})")
+        return True, {"server_id": server_id, "server_name": server_name}
+
+    links = _wait_server_links(sb, timeout=30)
+    if not links:
+        print("  ⚠️ 页面未出现服务器卡片，尝试直接读取账户服务器接口...")
+        links = _get_server_links_from_api(sb)
+
+    if not links:
+        print("  ⚠️ 仍未获取到服务器，刷新账户页后重试...")
+        try:
+            sb.open("https://betadash.lunes.host/")
+            time.sleep(3)
+        except Exception as e:
+            print(f"  ⚠️ 刷新账户页失败: {e}")
+        links = _wait_server_links(sb, timeout=20)
+
+    if not links:
+        try:
+            body_text = sb.execute_script(
+                "return document.body ? document.body.innerText.trim() : '';"
+            ) or ""
+        except Exception:
+            body_text = ""
+        snippet = re.sub(r'\s+', ' ', body_text)[:200]
+        print(f"❌ 未找到服务器卡片。当前页面内容片段: {snippet or '空'}")
+        try:
+            sb.save_screenshot("no_server_card.png")
+        except Exception:
+            pass
+        return False, {"error": f"未找到服务器卡片（页面: {snippet or '空'}）"}
+
+    target = links[0]
+    server_id = str(target["id"])
+    server_name = target.get("name") or ""
+    print(f"🖱️ 打开服务器卡片 (ID: {server_id}{', ' + server_name if server_name else ''})")
+
+    clicked = False
     try:
-        sb.wait_for_element('a.server-card', timeout=15)
-    except Exception:
-        print("❌ 未找到服务器卡片（可能没有服务器）")
-        return False, {"error": "未找到服务器卡片，可能账户无服务器"}
+        clicked = sb.execute_script("""
+        (function(){
+            var anchors = document.querySelectorAll('a[href]');
+            for (var i = 0; i < anchors.length; i++) {
+                var href = anchors[i].getAttribute('href') || '';
+                if (href.indexOf('/servers/%s') === 0) { anchors[i].click(); return true; }
+            }
+            return false;
+        })()
+        """ % server_id)
+    except Exception as e:
+        print(f"  ⚠️ 点击服务器卡片失败: {e}")
 
-    cards = sb.find_elements('a.server-card')
-    if not cards:
-        return False, {"error": "未找到服务器卡片"}
-
-    card = cards[0]
-    href = card.get_attribute('href')
-    if not href:
-        return False, {"error": "卡片缺少 href 属性"}
-
-    match = re.search(r'/servers/(\d+)', href)
-    if not match:
-        return False, {"error": f"无法从 href 解析服务器 ID: {href}"}
-
-    server_id = match.group(1)
-    print(f"🖱️ 点击服务器卡片 (ID: {server_id})")
-    card.click()
-    time.sleep(3)
+    if not clicked:
+        target_url = f"https://betadash.lunes.host/servers/{server_id}"
+        print(f"  ⚠️ 未找到可点击的卡片，直接打开 {target_url}")
+        try:
+            sb.open(target_url)
+        except Exception as e:
+            print(f"  ⚠️ 直接打开服务器页失败: {e}")
 
     expected_url_prefix = f"https://betadash.lunes.host/servers/{server_id}"
-    for _ in range(10):
-        cur_url = sb.get_current_url().split('?')[0]
-        if cur_url == expected_url_prefix:
+    for _ in range(15):
+        cur_url = (sb.get_current_url() or "").split('?')[0]
+        if cur_url.startswith(expected_url_prefix):
             break
         time.sleep(1)
     else:
         return False, {"server_id": server_id, "error": f"跳转后 URL 不匹配，当前: {sb.get_current_url()}"}
 
-    page_title = sb.get_title() or ""
-    server_name = ""
-    if "Server " in page_title:
-        server_name = page_title.split("Server ", 1)[-1].strip()
-    else:
-        server_name = f"ID {server_id}"
-
+    server_name = _resolve_server_name(sb, server_id, server_name)
     print(f"✅ 成功访问服务器: {server_name} (ID: {server_id})")
     return True, {"server_id": server_id, "server_name": server_name}
 
